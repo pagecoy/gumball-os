@@ -120,13 +120,14 @@ static void shell_execute(int argc, char** argv) {
         term_write("  mkdir [DIR]          - Create a directory\n");
         term_write("  cd [DIR|..|/]        - Change directory\n");
         term_write("  pwd                  - Print the current working directory\n");
+        term_write("  defrag               - Reclaim wasted space\n");
         term_write("  debug                - Dump filesystem debug info\n");
     } 
     else if (str_equal(cmd, "clear")) {
         term_clear();
     } 
     else if (str_equal(cmd, "version")) {
-        term_write("Gumball v1.2.1\n");
+        term_write("Gumball v1.3.0\n");
     } 
     else if (str_equal(cmd, "echo")) {
         for (int i = 1; i < argc; i++) {
@@ -209,6 +210,12 @@ static void shell_execute(int argc, char** argv) {
         } else {
             fs_pwd();
         }
+    }
+    else if (str_equal(cmd, "defrag")) {
+        uint32_t freed = fs_defrag();
+        term_write("fs: defrag: reclaimed ");
+        term_write_uint(freed);
+        term_write(" bytes of data space\n");
     }
     else if (str_equal(cmd, "debug")) {
         fs_debug_dump();

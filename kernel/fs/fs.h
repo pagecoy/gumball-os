@@ -67,5 +67,6 @@ int fs_cd(const char* dirname);
 void fs_current_path(char* buf, int buf_size);
 void fs_debug_dump(void);
 void fs_pwd(void);
+uint32_t fs_defrag(void);
 
 #endif

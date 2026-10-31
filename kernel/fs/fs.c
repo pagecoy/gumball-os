@@ -26,8 +26,62 @@ static void fs_copy_name(char* dest, const char* src) {
     dest[i] = '\0';
 }
 
+/* Compacts data so no old data is left from deleted or overwritten entries.
+   Slide every live data block down to the start of the data region,
+   in offset order, then pull data_write_ptr back. Entry indices don't change,
+   only offsets. It reclaims space orphaned by rm/overwrites/regrown child lists.
+   Empty entries (size 0) own no data so theyre skipped */
+static void fs_compact(void) {
+    uint8_t order[GFS_MAX_FILES];
+    int n = 0;
+    for (int i = 0; i < GFS_MAX_FILES; i++) {
+        if (fs_header->files[i].used && fs_header->files[i].size > 0) {
+            order[n++] = (uint8_t) i;
+        }
+    }
+    /* insertion sort by offset, n <= 16 */
+    for (int i = 1; i < n; i++) {
+        uint8_t key = order[i];
+        int j = i - 1;
+        while (j >= 0 && fs_header->files[order[j]].offset > fs_header->files[key].offset) {
+            order[j + 1] = order[j];
+            j--;
+        }
+        order[j + 1] = key;
+    }
+    uint32_t write = sizeof(struct gfs_header);
+    for (int k = 0; k < n; k++) {
+        struct gfs_entry* e = &fs_header->files[order[k]];
+        uint8_t* src = ram_disk_start + e->offset;
+        uint8_t* dst = ram_disk_start + write;
+        /* dst <= src always (ascending order), forward copy is overlap-safe */
+        if (dst != src) {
+            for (uint32_t b = 0; b < e->size; b++) dst[b] = src[b];
+        }
+        e->offset = write;
+        write += e->size;
+    }
+    fs_header->data_write_ptr = write;
+}
+
+/* Guarantees needed bytes fit past data_write_ptr, compacting if not.
+   Returns 0 if it still doesn't fit. Call BEFORE mutating anything so
+   there's nothing to roll back. */
+static int fs_ensure_space(uint32_t need) {
+    if (fs_header->data_write_ptr + need <= ram_disk_size) return 1;
+    fs_compact();
+    return fs_header->data_write_ptr + need <= ram_disk_size;
+}
+
+/* Manual defrag. Returns bytes reclaimed. */
+uint32_t fs_defrag(void) {
+    uint32_t before = fs_header->data_write_ptr;
+    fs_compact();
+    return before - fs_header->data_write_ptr;
+}
+
 /* Bump allocator: hand out the next free chunk of the data region.
-   Old space from deleted/regrown entries is never reclaimed here */
+   Never reclaims space itself. fs_ensure_space/fs_compact do that. */
 static uint32_t fs_alloc_data(uint32_t size) {
     uint32_t offset = fs_header->data_write_ptr;
     fs_header->data_write_ptr += size;
@@ -80,25 +134,21 @@ static void fs_append_child(int dir_index, int child_index) {
     dir->size = new_size;
 }
 
-/* Rebuild a directory's child list without one entry (used by rm) */
+/* Removes a child entry from a directory (used by rm and mv).
+   Edits the list in place: keeps every other index, shifted left to close
+   the gap, then shrinks the directory's size. The leftover byte at the old
+   end is dead space that fs_compact reclaims later */
 static void fs_remove_child(int dir_index, int child_index) {
     struct gfs_entry* dir = &fs_header->files[dir_index];
-    uint8_t temp[GFS_MAX_FILES];
     uint32_t old_size = dir->size;
-    uint8_t* old_list = ram_disk_start + dir->offset;
+    uint8_t* list = ram_disk_start + dir->offset;
 
     uint32_t new_size = 0;
     for (uint32_t i = 0; i < old_size; i++) {
-        if (old_list[i] != (uint8_t) child_index) {
-            temp[new_size++] = old_list[i];
+        if (list[i] != (uint8_t) child_index) {
+            list[new_size++] = list[i];
         }
     }
-
-    uint32_t new_offset = fs_alloc_data(new_size);
-    uint8_t* dest = ram_disk_start + new_offset;
-    for (uint32_t i = 0; i < new_size; i++) dest[i] = temp[i];
-
-    dir->offset = new_offset;
     dir->size = new_size;
 }
 
@@ -241,6 +291,17 @@ static int fs_is_unsafe_target(int idx) {
     return 0;
 }
 
+/* Returns 1 if dir is ancestor itself or lives somewhere inside it
+   (walked via parent links). Used to block mv moving a folder into itself */
+static int fs_is_inside(int dir, int ancestor) {
+    int walk = dir;
+    while (walk != -1) {
+        if (walk == ancestor) return 1;
+        walk = fs_header->files[walk].parent;
+    }
+    return 0;
+}
+
 void fs_init(uint32_t magic, void* mbi_ptr) {
     /* 1. Verify GRUB actually passed us valid info */
     if (magic != 0x2BADB002) {
@@ -362,7 +423,10 @@ void fs_pwd(void) {
 
 /* Identical to mkdir: find a free slot, stamp name and type, set parent to what dir_idx is, 
    -> then call fs_append_child to append the new entry's index to dir_idx's children list.
-   The difference is type and mkdir starts with an empty child list of its own (size=0) */
+   The difference is type and mkdir starts with an empty child list of its own (size=0)
+ 
+   Before changing anything, it checks the data region has room (compacting if needed),
+   because fs_append_child writes a new child list at the end. */
 void fs_touch_file(const char* path) {
     int dir_idx;
     char name[GFS_NAME_LEN];
@@ -382,6 +446,13 @@ void fs_touch_file(const char* path) {
         term_write("fs: file '");
         term_write(path);
         term_write("' already exists\n");
+        term_set_color(0x0F);
+        return;
+    }
+
+    if (!fs_ensure_space(GFS_MAX_FILES)) {
+        term_set_color(0x0C);
+        term_write("fs: no data space left\n");
         term_set_color(0x0F);
         return;
     }
@@ -425,6 +496,13 @@ void fs_mkdir(const char* path) {
         term_write("fs: mkdir: '");
         term_write(path);
         term_write("' already exists\n");
+        term_set_color(0x0F);
+        return;
+    }
+
+    if (!fs_ensure_space(GFS_MAX_FILES)) {
+        term_set_color(0x0C);
+        term_write("fs: no data space left\n");
         term_set_color(0x0F);
         return;
     }
@@ -543,6 +621,13 @@ void fs_write_file(const char* path, const char* content, uint32_t size) {
         return;
     }
 
+    if (!fs_ensure_space(size + GFS_MAX_FILES)) {
+        term_set_color(0x0C);
+        term_write("fs: no data space left\n");
+        term_set_color(0x0F);
+        return;
+    }
+
     if (idx == -1) {
         if (fs_header->num_files >= GFS_MAX_FILES) {
             term_set_color(0x0C);
@@ -626,6 +711,22 @@ void fs_rename_file(const char* old_path, const char* new_path) {
         term_write("fs: mv: file '");
         term_write(new_path);
         term_write("' already exists\n");
+        term_set_color(0x0F);
+        return;
+    }
+
+    if (fs_is_inside(new_dir, idx)) {
+        term_set_color(0x0C);
+        term_write("fs: mv: cannot move '");
+        term_write(old_path);
+        term_write("' into itself\n");
+        term_set_color(0x0F);
+        return;
+    }
+
+    if (old_dir != new_dir && !fs_ensure_space(GFS_MAX_FILES)) {
+        term_set_color(0x0C);
+        term_write("fs: no data space left\n");
         term_set_color(0x0F);
         return;
     }
