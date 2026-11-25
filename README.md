@@ -9,7 +9,8 @@ A terminal-only operating system kernel, written from scratch for x86 in C and a
 - **Version:** v1.3.0 (see [CHANGELOG.md](./CHANGELOG.md))
 - **Stage:** early development. Boots in QEMU, has a working shell and file system.
 - **Storage:** RAM disk only. GRUB loads `disk.img` into memory, so nothing persists across a reboot. The disk is formatted fresh every boot.
-- **File system:** GFS2 is what it currently uses. GFS3 is being designed (see [`docs/GFS/GFS3.md`](./docs/GFS/GFS3.md)).
+- **File system:** GFS2 is what it currently uses. GFS3 is design-only and on hold until memory management and a VFS exist (see [`docs/GFS/GFS3.md`](./docs/GFS/GFS3.md)).
+- **Focus now:** kernel foundations (physical memory manager, then VFS). New shell commands are paused. See the [Roadmap](#roadmap).
 
 ## Quick Start
 
@@ -63,19 +64,39 @@ GRUB  ->  loads the kernel + disk.img (as a Multiboot module)
 
 Learn more about the file system in [`GFS.md`](./GFS.md). Full details for each version are in [`docs/GFS/`](./docs/GFS/).
 
-GFS2 only writes forward, so edits and deletes leave dead space behind. `defrag` (and automatic compaction when the disk fills up) reclaims it. GFS3 is being designed to avoid the problem.
+GFS2 only writes forward, so edits and deletes leave dead space behind. `defrag` (and automatic compaction when the disk fills up) reclaims it. GFS3 is designed to avoid the problem, but it is on hold (see Roadmap).
 
-## Things I Wanna Add
+## Roadmap
 
-- GFS3: a block-based file system with a free map
-- A nano-like text editor
-- Real memory management
-- A `df`-style disk usage command
-- A disk driver, so files can persist across reboots
-- Custom VGA fonts
-- Better metadata management
-- Journaling/crash recovery
-- My own terminal programs, like [`mark`](https://github.com/pagecoy/mark.git)
+After sharing Gumball on r/osdev, I got solid advice from someone (shout out to them!). I mistakenly built my own file system before the kernel had real memory management under it. That taught me a lot about allocators and fragmentation, but the foundations should come first. So the plan changed.
+
+**Planned, in order:**
+
+1. **Physical memory manager (PMM):** tracks which chunks of RAM are free or used
+2. **Kernel heap allocator (`kmalloc`/`kfree`):** hands out memory to the rest of the kernel, built on the PMM
+3. Move GFS off its own allocator onto the kernel heap
+4. **Virtual File System (VFS):** one interface the shell talks to, so any file system can be used underneath. GFS becomes the first backend
+5. A second backend (maybe ext2) to prove the VFS works
+6. **Paging:** a CPU feature that gives each program its own private view of memory (needed before running separate programs)
+7. Minimal C standard library, then try porting something like busybox as a stress test (likely needs paging, syscalls, and a program loader first)
+
+**Planned architecture** (each layer uses the one below):
+
+```
+Memory                  Files
+------                  -----
+shell, VFS, GFS         shell
+kernel heap             VFS
+PMM                     GFS or ext2
+RAM
+
+Memory: shell, VFS, and GFS ask the kernel heap for memory. The kernel heap asks the PMM for frames. The PMM tracks which parts of RAM are free.
+Files: the shell never talks to a file system directly, only through the VFS.
+```
+
+**On hold:** new shell commands, a disk driver, GFS3 implementation.
+
+Only bugs (especially data corruption) get fixed in the meantime. Everything in this section is planned, not done.
 
 ## Why This Exists
 
